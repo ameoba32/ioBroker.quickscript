@@ -1,8 +1,21 @@
 {
     "common": {
         "name": "quickscript",
-        "version": "0.2.8",
+        "version": "0.2.9",
         "news": {
+            "0.2.9": {
+                "en": "sendTo now delivers replies: promise and callback forms both work, answers come from the ioBroker messagebox over pub/sub",
+                "de": "sendTo liefert jetzt Antworten: Promise- und Callback-Form funktionieren, Antworten kommen über die ioBroker-Messagebox per Pub/Sub",
+                "ru": "sendTo теперь возвращает ответы: работают и Promise, и колбэк, ответ приходит через messagebox ioBroker по pub/sub",
+                "pt": "sendTo agora entrega respostas: as formas promise e callback funcionam, as respostas chegam pela messagebox do ioBroker via pub/sub",
+                "nl": "sendTo levert nu antwoorden: promise- en callback-vorm werken, antwoorden komen via de ioBroker messagebox over pub/sub",
+                "fr": "sendTo renvoie désormais les réponses : les formes promesse et callback fonctionnent, les réponses arrivent par la messagebox ioBroker via pub/sub",
+                "it": "sendTo ora restituisce le risposte: funzionano sia la forma promise sia quella callback, le risposte arrivano dalla messagebox ioBroker via pub/sub",
+                "es": "sendTo ahora entrega respuestas: funcionan las formas promise y callback, las respuestas llegan por la messagebox de ioBroker vía pub/sub",
+                "pl": "sendTo zwraca teraz odpowiedzi: działają zarówno forma promise, jak i callback, odpowiedzi przychodzą przez messagebox ioBroker po pub/sub",
+                "uk": "sendTo тепер повертає відповіді: працюють і Promise, і колбек, відповідь надходить через messagebox ioBroker по pub/sub",
+                "zh-cn": "sendTo 现在能收到回复：Promise 和回调两种形式都可用，回复经 pub/sub 从 ioBroker messagebox 送达"
+            },
             "0.2.7": {
                 "en": "Linux-only support declared explicitly, real integration test added",
                 "de": "Linux-only-Unterstützung explizit erklärt, echter Integrationstest ergänzt",

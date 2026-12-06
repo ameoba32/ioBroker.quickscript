@@ -375,6 +375,12 @@ struct TimerEntry {
     interval_ms: Option<u64>,
 }
 
+/// One outstanding `sendTo` waiting for the target adapter's answer.
+struct ReplySlot {
+    cb_id: u32,
+    deadline: Instant,
+}
+
 struct SharedState {
     namespace: String,
     instance_id: String,
@@ -387,6 +393,10 @@ struct SharedState {
     timers: Vec<TimerEntry>,
     next_timer_id: u32,
     new_psub_patterns: Vec<String>,
+    /// Outgoing `sendTo` calls still waiting for an answer, keyed by `callback.id`.
+    replies: HashMap<u32, ReplySlot>,
+    /// Source of the next `callback.id` we hand to an outgoing `sendTo`.
+    next_callback_id: u32,
 }
 
 impl SharedState {
@@ -503,21 +513,118 @@ impl SharedState {
         }
     }
 
-    fn send_to(&mut self, target: &str, command: &str, msg_json: &str) {
+    /// Publish a message to another adapter and remember it, so the answer can be
+    /// routed back to the script.
+    ///
+    /// Mirrors `adapter._sendTo` in js-controller: when a callback id is given, the
+    /// envelope carries `callback: { message, id, ack: false, time }`. The target
+    /// adapter answers by sending the same envelope back with `ack: true`, and
+    /// js-controller hands us `obj.message` when `obj.callback.id` matches.
+    /// Returns the callback id handed to the adapter, or 0 when nobody listens.
+    fn send_to(&mut self, target: &str, command: &str, msg_json: &str, cb_id: u32) -> u32 {
         let msg_val: JsonValue = serde_json::from_str(msg_json).unwrap_or(JsonValue::Null);
-        let full_target = if target.starts_with("system.adapter.") {
+        let mut full_target = if target.starts_with("system.adapter.") {
             target.to_string()
         } else {
             format!("system.adapter.{}", target)
         };
-        let chan = format!("{}{}", MESSAGE_PREFIX, full_target);
-        let payload = json!({
+        // An adapter name without an instance number is sent to instance 0. Only an
+        // explicit ".<digits>" counts as an instance: tr-064, s7 and enigma2 end in a
+        // digit but carry none, so they still get ".0" appended.
+        let has_instance = match full_target.rsplit('.').next() {
+            Some(last) => !last.is_empty() && last.chars().all(|c| c.is_ascii_digit()),
+            None => false,
+        };
+        if !has_instance {
+            full_target.push_str(".0");
+        }
+
+        let mut envelope = json!({
             "command": command,
             "message": msg_val,
             "from": self.instance_id,
-        })
-        .to_string();
-        let _ = self.states_conn.cmd(&["publish", &chan, &payload]);
+        });
+
+        // A script that floods sendTo in a loop must not grow the wait table without
+        // bound: every entry lives at most 20 s, but the table itself is capped.
+        if cb_id != 0 && self.replies.len() >= 1024 {
+            self.log("warn", "sendTo: too many unanswered calls, dropping this one");
+            return 0;
+        }
+
+        let callback_id = if cb_id != 0 {
+            let id = self.next_callback_id;
+            self.next_callback_id = if self.next_callback_id >= 4_294_967_295 {
+                1
+            } else {
+                self.next_callback_id + 1
+            };
+            if let Some(obj) = envelope.as_object_mut() {
+                obj.insert(
+                    "callback".to_string(),
+                    json!({
+                        "message": msg_val,
+                        "id": id,
+                        "ack": false,
+                        "time": chrono::Utc::now().timestamp_millis(),
+                    }),
+                );
+            }
+            self.replies.insert(
+                id,
+                ReplySlot {
+                    cb_id,
+                    deadline: Instant::now() + Duration::from_secs(20),
+                },
+            );
+            id
+        } else {
+            0
+        };
+
+        let chan = format!("{}{}", MESSAGE_PREFIX, full_target);
+        let payload = envelope.to_string();
+        if let Err(e) = self.states_conn.cmd(&["publish", &chan, &payload]) {
+            // No publish, no answer: drop the slot now so the caller is not left
+            // waiting 20 s for a reply that can never arrive.
+            if callback_id != 0 {
+                self.replies.remove(&callback_id);
+            }
+            self.log("warn", &format!("sendTo publish failed: {}", e));
+            return 0;
+        }
+        callback_id
+    }
+
+    /// Answer from an adapter. The envelope is the request echoed back with
+    /// `callback.ack = true`, so the callback id identifies the wait.
+    fn take_reply(&mut self, payload: &str) -> Option<(u32, String)> {
+        let v: JsonValue = serde_json::from_str(payload).ok()?;
+        let cb = v.get("callback")?;
+        if cb.get("ack").and_then(|x| x.as_bool()) != Some(true) {
+            return None;
+        }
+        let id = u32::try_from(cb.get("id").and_then(|x| x.as_u64())?).ok()?;
+        let slot = self.replies.remove(&id)?;
+        // js-controller calls the script callback with `obj.message`.
+        // Serialise straight out of the parsed tree: a clone here would copy the
+        // whole answer (getHistory can return thousands of points).
+        let answer = serde_json::to_string(v.get("message").unwrap_or(&JsonValue::Null)).ok()?;
+        Some((slot.cb_id, answer))
+    }
+
+    /// Expired waits answer `null` instead of hanging forever.
+    fn expire_replies(&mut self, now: Instant) -> Vec<u32> {
+        let mut expired = Vec::new();
+        self.replies.retain(|_, slot| {
+            if now >= slot.deadline {
+                expired.push(slot.cb_id);
+                false
+            } else {
+                true
+            }
+        });
+        expired
     }
 }
 
@@ -574,14 +681,71 @@ export function schedule(expr, cb) {
     globalThis.__qs_schedule(cbId, String(expr));
 }
 
-export function sendTo(adapterName, command, message) {
+export function sendTo(adapterName, command, message, callback) {
     let cmd = command;
     let msg = message;
-    if (message === undefined && typeof command !== 'string') {
-        msg = command;
+    let cb = callback;
+    // sendTo(adapter, cb) and sendTo(adapter, cmd, cb): a function in any argument
+    // slot is the callback, never a payload. JSON.stringify(function) is undefined,
+    // which would break the native call and leak the registered callback id.
+    if (typeof msg === 'function') {
+        cb = msg;
+        msg = undefined;
+    }
+    if (typeof cmd === 'function') {
+        cb = cmd;
+        cmd = 'send';
+        msg = undefined;
+    }
+    // sendTo(adapter, obj) / sendTo(adapter, obj, cb): a non-string second argument
+    // is the payload, not the command. Without this shift the object would become
+    // the command name ("[object Object]") and the message would be lost.
+    if (msg === undefined && typeof cmd !== 'string') {
+        msg = cmd;
         cmd = 'send';
     }
-    globalThis.__qs_send_to(String(adapterName), String(cmd || 'send'), JSON.stringify(msg ?? null));
+    if (typeof adapterName !== 'string') adapterName = String(adapterName);
+    const cmdStr = String(cmd || 'send');
+    // Serialise before creating the Promise: a throwing or non-serialisable payload
+    // must fail loudly here, not leave a registered callback id behind forever.
+    // The trailing fallback covers values stringify drops (Symbol, function).
+    const payload = JSON.stringify(msg ?? null) ?? 'null';
+
+    const run = (cb) => new Promise((resolve, reject) => {
+        // One exit for every path: a refused call must fire the user callback exactly
+        // like an expired wait does, or callback-style callers never wake up.
+        const finish = (answer) => {
+            globalThis.__qs_callbacks.delete(cbId);
+            if (typeof cb === 'function') {
+                try {
+                    const res = cb(answer);
+                    if (res && typeof res.catch === 'function') {
+                        res.catch(e => globalThis.__qs_log('error', 'sendTo callback error: ' + globalThis.__qs_error_text(e)));
+                    }
+                } catch (e) {
+                    globalThis.__qs_log('error', 'sendTo callback error: ' + globalThis.__qs_error_text(e));
+                }
+            }
+            resolve(answer);
+        };
+        const cbId = globalThis.__qs_register_cb(finish);
+        try {
+            // 0 means the native side refused the call (no reply table slot or a
+            // failed publish): drop the wait now instead of expecting an answer.
+            if (!globalThis.__qs_send_to(adapterName, cmdStr, payload, cbId)) {
+                globalThis.__qs_callbacks.delete(cbId);
+                finish(null);
+            }
+        } catch (e) {
+            globalThis.__qs_callbacks.delete(cbId);
+            reject(e);
+        }
+    });
+
+    // With a callback the returned Promise is only a convenience. Without one the
+    // Promise is the API: the wait expires to null on its own, so fire-and-forget
+    // callers that ignore the result keep working.
+    return run(typeof cb === 'function' ? cb : null);
 }
 
 export function log(msg, level = 'info') {
@@ -641,8 +805,8 @@ globalThis.__qs_error_text = function(err) {
 globalThis.__qs_invoke_cb = function(id, argJson) {
     const rec = globalThis.__qs_callbacks.get(id);
     if (!rec) return;
-    const fn = (typeof rec === 'function') ? rec : rec.fn;
-    const name = (typeof rec === 'function') ? '' : (rec.name || '');
+    const fn = rec.fn;
+    const name = rec.name || '';
     if (typeof fn !== 'function') return;
     const arg = argJson ? JSON.parse(argJson) : undefined;
     Promise.resolve().then(() => fn(arg)).catch(err => {
@@ -820,8 +984,8 @@ impl JsEngine {
                     "__qs_send_to",
                     Function::new(
                         ctx.clone(),
-                        move |target: String, cmd: String, msg_json: String| {
-                            s4.lock().unwrap().send_to(&target, &cmd, &msg_json);
+                        move |target: String, cmd: String, msg_json: String, cb_id: u32| -> u32 {
+                            s4.lock().unwrap().send_to(&target, &cmd, &msg_json, cb_id)
                         },
                     )
                     .map_err(|e| e.to_string())?,
@@ -1164,6 +1328,10 @@ fn main() {
         timers: Vec::new(),
         next_timer_id: 1,
         new_psub_patterns: Vec::new(),
+        replies: HashMap::new(),
+        // Seed from the clock, never from 1: a reply still in flight to the previous
+        // process could otherwise land on our first wait after a restart.
+        next_callback_id: (chrono::Utc::now().timestamp_millis() as u32) | 1,
     }));
 
     // Discover active log targets (e.g., system.adapter.admin.0.logging)
@@ -1190,7 +1358,17 @@ fn main() {
 
     // Subscribe to internal channels: sigKill & *.logging
     let sigkill_chan = format!("{}{}.sigKill", STATES_PREFIX, instance_id);
-    let _ = sub_conn.send_cmd(&["psubscribe", &sigkill_chan, "io.system.adapter.*.logging"]);
+    // Answers to our own sendTo calls come back addressed to this instance.
+    // The states server prefixes patterns and keys with its namespace itself, so
+    // the subscription pattern is the bare name; the channel that actually arrives
+    // on pmessage carries the prefix ("io.messagebox.system.adapter.quickscript.0").
+    let reply_pat = format!("{}{}", MESSAGE_PREFIX, instance_id);
+    let reply_chan = format!("{}{}", STATES_PREFIX, reply_pat);
+    // The states server honours only ONE pattern per psubscribe command (extra
+    // arguments are silently dropped), so each channel needs its own command.
+    let _ = sub_conn.send_cmd(&["psubscribe", &sigkill_chan]);
+    let _ = sub_conn.send_cmd(&["psubscribe", "io.system.adapter.*.logging"]);
+    let _ = sub_conn.send_cmd(&["psubscribe", &reply_pat]);
 
     // Report initial alive & connected states
     let start_instant = Instant::now();
@@ -1237,9 +1415,21 @@ fn main() {
 
     loop {
         // 1. Drain incoming Redis pub/sub messages (auto-reconnect on EOF / socket error)
+        //    Bounded per pass by count and by time: under a dense event stream read_resp
+        //    never times out, and an unbounded drain would starve timers, cron and
+        //    expired sendTo waits.
+        let mut drained = 0u32;
+        let drain_start = Instant::now();
         loop {
+            if drained >= 200 || drain_start.elapsed() >= Duration::from_millis(50) {
+                break;
+            }
             match sub_conn.read_resp() {
-                Ok(RespValue::Array(items)) => {
+                Ok(frame) => {
+                    // Count every frame, not only arrays: a stray non-array reply must
+                    // not be able to spin this loop without progress.
+                    drained += 1;
+                    let RespValue::Array(items) = frame else { continue };
                     if items.len() >= 4 && items[0].as_str() == Some("pmessage") {
                         let channel = items[2].as_str().unwrap_or("");
                         let payload = items[3].as_str().unwrap_or("");
@@ -1254,6 +1444,21 @@ fn main() {
                                     st.set_foreign_state(&format!("{}.alive", instance_id), "false", true, None);
                                     st.set_foreign_state(&format!("{}.connected", instance_id), "false", true, None);
                                     std::process::exit(0);
+                                }
+                            }
+                            continue;
+                        }
+
+                        // The reply channel has no wildcard, so an exact match is enough
+                        // and cannot be spoofed by a lookalike instance name.
+                        if channel == reply_chan {
+                            let taken = {
+                                let mut st = shared.lock().unwrap();
+                                st.take_reply(payload)
+                            };
+                            if let Some((cb_id, reply_json)) = taken {
+                                if let Some(ref eng) = engine {
+                                    eng.invoke_callback(cb_id, Some(reply_json));
                                 }
                             }
                             continue;
@@ -1321,12 +1526,13 @@ fn main() {
                         }
                     }
                 }
-                Ok(_) => {}
                 Err(ref e) if e == "TIMEOUT" => break,
                 Err(_) => {
                     // PubSub socket disconnected — reconnect and replay all subscriptions
                     if sub_conn.reconnect() {
-                        let _ = sub_conn.send_cmd(&["psubscribe", &sigkill_chan, "io.system.adapter.*.logging"]);
+                        let _ = sub_conn.send_cmd(&["psubscribe", &sigkill_chan]);
+                        let _ = sub_conn.send_cmd(&["psubscribe", "io.system.adapter.*.logging"]);
+                        let _ = sub_conn.send_cmd(&["psubscribe", &reply_pat]);
                         let pats: Vec<String> = {
                             let st = shared.lock().unwrap();
                             st.subs
@@ -1373,6 +1579,17 @@ fn main() {
             }
         }
 
+        // 2b. Give up on sendTo calls that never got an answer
+        let expired_replies = {
+            let mut st = shared.lock().unwrap();
+            st.expire_replies(now_inst)
+        };
+        if let Some(ref eng) = engine {
+            for cb_id in expired_replies {
+                eng.invoke_callback(cb_id, Some("null".to_string()));
+            }
+        }
+
         // 3. Fire due cron schedules once per minute
         let local_now = Local::now();
         let cur_min_key = (local_now.day(), local_now.hour(), local_now.minute());
@@ -1405,6 +1622,10 @@ fn main() {
                     .unwrap()
                     .log("info", "File change detected — dropping old QuickJS VM and reloading scripts...");
                 engine = None;
+                // Pending sendTo waits belong to the dead VM: its callback ids mean
+                // nothing in the new one, so a late answer must not hit a stranger's
+                // callback id.
+                shared.lock().unwrap().replies.clear();
                 match JsEngine::new_and_load(&scripts_dir, shared.clone()) {
                     Ok((new_eng, count)) => {
                         engine = Some(new_eng);
